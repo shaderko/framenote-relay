@@ -500,7 +500,11 @@ const server = http.createServer((req, res) => {
   handleHttp(req, res);
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({
+  server,
+  pingInterval: 15000,   // Send pings every 15 s to keep WS alive through Cloudflare
+  pingTimeout: 10000,    // If no pong within 10 s, consider the connection dead
+});
 
 wss.on("connection", handleWebSocket);
 
