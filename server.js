@@ -387,7 +387,7 @@ function writeHttpResponse(res, result) {
 
   if (body && body.length > 0) {
     res.writeHead(status, responseHeaders);
-    res.end(Buffer.from(body, "base64"));
+    res.end(body);
   } else {
     res.writeHead(status, responseHeaders);
     res.end();
