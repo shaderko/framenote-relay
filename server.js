@@ -305,10 +305,15 @@ function handleWebSocket(ws, req) {
 // ---------------------------------------------------------------------------
 
 /**
- * Tunnels an HTTP request from joiner → relay → host WebSocket → back.
- * Handles any path: /join, /session/{token}/media, /session/{token}/events, etc.
+ * Sends an HTTP request to the host via WebSocket and waits for the response.
+ * @param {object} session - The relay session (has host WebSocket)
+ * @param {string} method - HTTP method
+ * @param {string} path - Full path including query string
+ * @param {object} headers - Request headers
+ * @param {Buffer|null} body - Request body (already read)
+ * @returns {Promise<{status: number, headers: object, body: string}>}
  */
-function tunnelRequest(session, req, url) {
+function tunnelRequest(session, method, path, headers, body) {
   const requestId = randomUUID();
   const pending = {
     id: requestId,
@@ -329,44 +334,29 @@ function tunnelRequest(session, req, url) {
 
   pending.timer = setTimeout(() => {
     pendingHttp.delete(requestId);
-    reject(new Error("Host did not respond in time"));
+    if (pending.reject) {
+      pending.reject(new Error("Host did not respond in time"));
+    }
   }, 60000);
 
   pendingHttp.set(requestId, pending);
 
-  // Collect body for POST/PUT requests
-  let body = null;
-  const bodyPromise = new Promise((resolve) => {
-    if (req.method === "GET" || req.method === "HEAD") {
-      resolve(null);
-      return;
-    }
-    const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => {
-      body = Buffer.concat(chunks);
-      resolve(body);
-    });
+  const forwardHeaders = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (["host", "connection", "upgrade"].includes(key)) continue;
+    forwardHeaders[key] = value;
+  }
+
+  send(session.host, {
+    type: "http-request",
+    id: requestId,
+    method,
+    path,
+    headers: forwardHeaders,
+    body: body && body.length > 0 ? body.toString("base64") : null,
   });
 
-  return bodyPromise.then((body) => {
-    const forwardHeaders = {};
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (["host", "connection", "upgrade"].includes(key)) continue;
-      forwardHeaders[key] = value;
-    }
-
-    send(session.host, {
-      type: "http-request",
-      id: requestId,
-      method: req.method || "GET",
-      path: url.pathname + (url.search || ""),
-      headers: forwardHeaders,
-      body: body ? body.toString("base64") : null,
-    });
-
-    return promise;
-  }).then((result) => {
+  return promise.then((result) => {
     clearTimeout(pending.timer);
     return result;
   }).catch((err) => {
@@ -381,7 +371,9 @@ function writeHttpResponse(res, result) {
   const headers = result.headers || {};
   const body = result.body;
 
-  const responseHeaders = {};
+  const responseHeaders = {
+    "Access-Control-Allow-Origin": "*",
+  };
   const passthrough = [
     "content-type", "content-length", "content-range", "accept-ranges",
     "cache-control", "etag", "last-modified",
@@ -392,8 +384,6 @@ function writeHttpResponse(res, result) {
       responseHeaders[k] = v;
     }
   }
-  // Always add CORS headers
-  responseHeaders["Access-Control-Allow-Origin"] = "*";
 
   if (body && body.length > 0) {
     res.writeHead(status, responseHeaders);
@@ -404,10 +394,27 @@ function writeHttpResponse(res, result) {
   }
 }
 
+/**
+ * Reads the full request body into a Buffer.
+ * Handles both async iteration and event-based streaming.
+ */
+function readBody(req) {
+  return new Promise((resolve) => {
+    if (req.method === "GET" || req.method === "HEAD") {
+      resolve(null);
+      return;
+    }
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+  });
+}
+
 async function handleHttp(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const parts = url.pathname.split("/").filter(Boolean);
   let session = null;
+  let body = null;
 
   if (parts.length >= 1 && parts[0] === "join") {
     // POST /join — look up session by code from the request body
@@ -416,10 +423,21 @@ async function handleHttp(req, res) {
       res.end("Method not allowed");
       return;
     }
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString());
-    const code = String(body.code || "");
+    body = await readBody(req);
+    if (!body) {
+      res.writeHead(400);
+      res.end(JSON.stringify({ error: "Request body is required" }));
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(body.toString());
+    } catch {
+      res.writeHead(400);
+      res.end(JSON.stringify({ error: "Invalid JSON in request body" }));
+      return;
+    }
+    const code = String(parsed.code || "");
     session = sessions.get(code);
     if (!session || !session.host) {
       res.writeHead(404);
@@ -442,11 +460,22 @@ async function handleHttp(req, res) {
     return;
   }
 
+  // Read body if not already read (for non-/join POST requests like events)
+  if (!body) {
+    body = await readBody(req);
+  }
+
   try {
-    const result = await tunnelRequest(session, req, url);
+    const path = url.pathname + (url.search || "");
+    const result = await tunnelRequest(
+      session,
+      req.method || "GET",
+      path,
+      req.headers,
+      body,
+    );
     writeHttpResponse(res, result);
   } catch (err) {
-    pendingHttp.delete(err.requestId);
     res.writeHead(502);
     res.end("Tunnel error: " + err.message);
   }
