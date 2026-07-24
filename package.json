@@ -1,0 +1,13 @@
+{
+  "name": "framenote-relay",
+  "version": "1.0.0",
+  "description": "WebSocket relay + HTTP tunnel for FrameNote peer-to-peer sessions across the internet",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
