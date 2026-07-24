@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import { WebSocket } from "ws";
 
-const MAX_MEDIA_CHUNK = 2 * 1024 * 1024;
+const MAX_MEDIA_CHUNK = 512 * 1024;
 
 function freePort() {
   return new Promise((resolve, reject) => {

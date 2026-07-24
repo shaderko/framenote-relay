@@ -62,7 +62,9 @@ import { randomUUID } from "node:crypto";
 const PORT = parseInt(process.env.PORT || "3780", 10);
 const HOST = process.env.HOST || "0.0.0.0";
 const CODE_LENGTH = 6;
-const MAX_MEDIA_CHUNK = 2 * 1024 * 1024;
+// Keep any one media send short enough that playback-control polling is not
+// trapped behind a multi-second upload on a slower host connection.
+const MAX_MEDIA_CHUNK = 512 * 1024;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 
 // ---------------------------------------------------------------------------
