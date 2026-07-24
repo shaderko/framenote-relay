@@ -62,6 +62,8 @@ import { randomUUID } from "node:crypto";
 const PORT = parseInt(process.env.PORT || "3780", 10);
 const HOST = process.env.HOST || "0.0.0.0";
 const CODE_LENGTH = 6;
+const MAX_MEDIA_CHUNK = 2 * 1024 * 1024;
+const HEARTBEAT_INTERVAL_MS = 15_000;
 
 // ---------------------------------------------------------------------------
 // State
@@ -93,9 +95,11 @@ function generateCode() {
 }
 
 function send(ws, data) {
-  if (ws && ws.readyState === ws.OPEN) {
+  if (ws && ws.readyState === 1) {
     ws.send(JSON.stringify(data));
+    return true;
   }
+  return false;
 }
 
 function getSessionByToken(token) {
@@ -103,6 +107,37 @@ function getSessionByToken(token) {
     if (session.token === token) return session;
   }
   return null;
+}
+
+function releaseTunnelSlot(pending) {
+  const session = pending.session;
+  if (!session) return;
+  session.requestQueue = session.requestQueue.filter((id) => id !== pending.id);
+  if (session.inFlight === pending.id) session.inFlight = null;
+  dispatchNextTunnelRequest(session);
+}
+
+function dispatchNextTunnelRequest(session) {
+  if (session.inFlight || !session.host || session.host.readyState !== 1) return;
+  while (session.requestQueue.length > 0) {
+    let index = session.requestQueue.findIndex((id) => {
+      const pending = pendingHttp.get(id);
+      return pending && !pending.isMedia;
+    });
+    const mediaIndex = session.requestQueue.findIndex((id) => pendingHttp.get(id)?.isMedia);
+    if (mediaIndex >= 0 && (index < 0 || session.controlSinceMedia >= 4)) index = mediaIndex;
+    if (index < 0) index = 0;
+    const [requestId] = session.requestQueue.splice(index, 1);
+    const pending = pendingHttp.get(requestId);
+    if (!pending) continue;
+    session.inFlight = requestId;
+    session.controlSinceMedia = pending.isMedia ? 0 : session.controlSinceMedia + 1;
+    if (send(session.host, pending.message)) return;
+    session.inFlight = null;
+    pendingHttp.delete(requestId);
+    clearTimeout(pending.timer);
+    pending.reject(new Error("Host is not connected"));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -113,25 +148,26 @@ function handleWebSocket(ws, req) {
   let role = null; // "host" | "joiner"
   let code = null;
   let peerId = null;
+  let binaryResponseId = null;
+  ws.isAlive = true;
+  ws.on("pong", () => {
+    ws.isAlive = true;
+  });
 
   ws.on("message", (raw, isBinary) => {
-    // Binary frames are always HTTP response bodies (sent right after a
-    // http-response text frame).
     if (isBinary) {
-      const pending = [...pendingHttp.values()].find((p) => p.expectingBody);
-      if (pending) {
-        pending.chunks.push(Buffer.from(raw));
-        pending.bodyReceived = true;
-        if (
-          pending.expectedLength &&
-          pending.chunks.reduce((s, c) => s + c.length, 0) >=
-            pending.expectedLength
-        ) {
-          finishHttpResponse(pending);
-        } else if (!pending.expectedLength) {
-          // If no content-length, finalize after a short delay or on next
-          // control frame — handled by end marker.
-        }
+      const pending = binaryResponseId
+        ? pendingHttp.get(binaryResponseId)
+        : null;
+      if (!pending || pending.host !== ws) return;
+      pending.chunks.push(Buffer.from(raw));
+      const received = pending.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+      if (received === pending.expectedLength) {
+        binaryResponseId = null;
+        finishHttpResponse(pending);
+      } else if (received > pending.expectedLength) {
+        binaryResponseId = null;
+        failHttpResponse(pending, "Host sent more bytes than declared");
       }
       return;
     }
@@ -164,6 +200,9 @@ function handleWebSocket(ws, req) {
           hostName: msg.hostName || "Host",
           videoName: msg.videoName || "Untitled",
           joiner: null,
+          requestQueue: [],
+          inFlight: null,
+          controlSinceMedia: 0,
         });
         send(ws, { type: "registered", code });
         console.log(`[host] Registered session ${code}`);
@@ -224,8 +263,17 @@ function handleWebSocket(ws, req) {
           finishHttpResponse(pending);
         } else if (msg.bodyLength) {
           // Body follows as binary frame(s)
-          pending.expectedLength = msg.bodyLength;
-          pending.expectingBody = true;
+          const bodyLength = Number(msg.bodyLength);
+          if (!Number.isSafeInteger(bodyLength) || bodyLength <= 0 || bodyLength > MAX_MEDIA_CHUNK) {
+            failHttpResponse(pending, "Host declared an invalid response body length");
+            return;
+          }
+          if (binaryResponseId !== null) {
+            failHttpResponse(pending, "Host interleaved binary response bodies");
+            return;
+          }
+          pending.expectedLength = bodyLength;
+          binaryResponseId = pending.id;
         } else {
           finishHttpResponse(pending);
         }
@@ -267,17 +315,31 @@ function handleWebSocket(ws, req) {
   });
 
   function finishHttpResponse(pending) {
-    pending.expectingBody = false;
+    clearTimeout(pending.timer);
     const body = Buffer.concat(pending.chunks);
     pending.resolve({
       status: pending.status || 200,
       headers: pending.headers || {},
       body,
+      method: pending.method,
     });
     pendingHttp.delete(pending.id);
+    releaseTunnelSlot(pending);
+  }
+
+  function failHttpResponse(pending, message) {
+    clearTimeout(pending.timer);
+    pendingHttp.delete(pending.id);
+    releaseTunnelSlot(pending);
+    pending.reject(new Error(message));
   }
 
   function cleanup() {
+    for (const pending of pendingHttp.values()) {
+      if (pending.host === ws) {
+        failHttpResponse(pending, "Host disconnected");
+      }
+    }
     if (code) {
       const session = sessions.get(code);
       if (session) {
@@ -322,9 +384,13 @@ function tunnelRequest(session, method, path, headers, body) {
     chunks: [],
     headers: null,
     status: null,
-    expectingBody: false,
     expectedLength: null,
     timer: null,
+    host: session.host,
+    method,
+    session,
+    isMedia: /\/session\/[^/]+\/(media|mix)(?:\?|$)/.test(path),
+    message: null,
   };
 
   const promise = new Promise((resolve, reject) => {
@@ -334,6 +400,7 @@ function tunnelRequest(session, method, path, headers, body) {
 
   pending.timer = setTimeout(() => {
     pendingHttp.delete(requestId);
+    releaseTunnelSlot(pending);
     if (pending.reject) {
       pending.reject(new Error("Host did not respond in time"));
     }
@@ -347,14 +414,16 @@ function tunnelRequest(session, method, path, headers, body) {
     forwardHeaders[key] = value;
   }
 
-  send(session.host, {
+  pending.message = {
     type: "http-request",
     id: requestId,
     method,
     path,
     headers: forwardHeaders,
     body: body && body.length > 0 ? body.toString("base64") : null,
-  });
+  };
+  session.requestQueue.push(requestId);
+  dispatchNextTunnelRequest(session);
 
   return promise.then((result) => {
     clearTimeout(pending.timer);
@@ -376,13 +445,19 @@ function writeHttpResponse(res, result) {
   };
   const passthrough = [
     "content-type", "content-length", "content-range", "accept-ranges",
-    "cache-control", "etag", "last-modified",
+    "content-encoding", "cache-control", "etag", "last-modified",
   ];
   for (const [k, v] of Object.entries(headers)) {
     const lower = k.toLowerCase();
     if (passthrough.includes(lower)) {
       responseHeaders[k] = v;
     }
+  }
+
+  // The relay has the complete bounded body at this point. Its actual byte
+  // length is authoritative; never forward a stale or decompressed length.
+  if (result.method !== "HEAD") {
+    responseHeaders["Content-Length"] = String(body?.length || 0);
   }
 
   if (body && body.length > 0) {
@@ -392,6 +467,22 @@ function writeHttpResponse(res, result) {
     res.writeHead(status, responseHeaders);
     res.end();
   }
+}
+
+function boundedMediaRange(value) {
+  if (!value) return `bytes=0-${MAX_MEDIA_CHUNK - 1}`;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(value).trim());
+  if (!match) return value;
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart) {
+    const suffix = Math.max(1, Math.min(Number(rawEnd) || 1, MAX_MEDIA_CHUNK));
+    return `bytes=-${suffix}`;
+  }
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || start < 0) return value;
+  const requestedEnd = rawEnd ? Number(rawEnd) : Number.MAX_SAFE_INTEGER;
+  const end = Math.min(requestedEnd, start + MAX_MEDIA_CHUNK - 1);
+  return `bytes=${start}-${end}`;
 }
 
 /**
@@ -467,11 +558,20 @@ async function handleHttp(req, res) {
 
   try {
     const path = url.pathname + (url.search || "");
+    const tunnelHeaders = { ...req.headers };
+    if (
+      req.method === "GET" &&
+      parts.length === 3 &&
+      parts[0] === "session" &&
+      parts[2] === "media"
+    ) {
+      tunnelHeaders.range = boundedMediaRange(tunnelHeaders.range);
+    }
     const result = await tunnelRequest(
       session,
       req.method || "GET",
       path,
-      req.headers,
+      tunnelHeaders,
       body,
     );
     writeHttpResponse(res, result);
@@ -500,13 +600,22 @@ const server = http.createServer((req, res) => {
   handleHttp(req, res);
 });
 
-const wss = new WebSocketServer({
-  server,
-  pingInterval: 15000,   // Send pings every 15 s to keep WS alive through Cloudflare
-  pingTimeout: 10000,    // If no pong within 10 s, consider the connection dead
-});
+const wss = new WebSocketServer({ server, maxPayload: 4 * 1024 * 1024 });
 
 wss.on("connection", handleWebSocket);
+
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, HEARTBEAT_INTERVAL_MS);
+heartbeat.unref();
+wss.on("close", () => clearInterval(heartbeat));
 
 server.listen(PORT, HOST, () => {
   console.log(`FrameNote Relay running on ${HOST}:${PORT}`);
